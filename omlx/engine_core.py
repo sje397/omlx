@@ -69,6 +69,9 @@ def _raise_request_output_error(output: RequestOutput) -> None:
 _global_mlx_executor: concurrent.futures.ThreadPoolExecutor | None = None
 
 # Fallback only: used when the MLX compile-cache clear symbol is unavailable
+_tts_mlx_executor: concurrent.futures.ThreadPoolExecutor | None = None
+
+# Fallback only: used when the MLX compile-cache clear symbol is unavailable
 # (see omlx/utils/compile_cache.py). In that case a per-engine MLX worker
 # thread cannot exit safely (its thread_local ~CompilerCache would free
 # @mx.compile graphs' Python objects without the GIL -> crash), so close()
@@ -132,6 +135,39 @@ def get_mlx_executor() -> concurrent.futures.ThreadPoolExecutor:
             initializer=_init_mlx_thread,
         )
     return _global_mlx_executor
+
+
+def _init_tts_mlx_thread() -> None:
+    """Initialize a thread-local MLX stream for the TTS executor thread.
+
+    TTS models (mlx-audio) don't use mlx-lm's module-level generation_stream,
+    so we only need to create a thread-local stream for Metal command buffer
+    isolation. This allows TTS to run independently of the LLM executor.
+    """
+    import mlx.core as mx
+
+    stream = mx.new_thread_local_stream(mx.default_device())
+    logger.info(f"TTS MLX executor thread initialized: stream = {stream}")
+
+
+def get_tts_mlx_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Get or create a dedicated MLX executor for TTS/audio models.
+
+    TTS models run on a separate executor thread to avoid competing with
+    LLM models for the global executor. This improves TTS latency when
+    the LLM model is loaded and active.
+
+    The TTS executor has its own thread-local MLX stream, so Metal command
+    buffers are isolated from the LLM executor.
+    """
+    global _tts_mlx_executor
+    if _tts_mlx_executor is None:
+        _tts_mlx_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="mlx-tts",
+            initializer=_init_tts_mlx_thread,
+        )
+    return _tts_mlx_executor
 
 
 @dataclass

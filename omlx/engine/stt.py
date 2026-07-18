@@ -18,7 +18,7 @@ from typing import Any
 
 import mlx.core as mx
 
-from ..engine_core import get_mlx_executor
+from ..engine_core import get_tts_mlx_executor
 from .base import BaseNonStreamingEngine
 
 logger = logging.getLogger(__name__)
@@ -228,7 +228,7 @@ class STTEngine(BaseNonStreamingEngine):
 
         loop = asyncio.get_running_loop()
         try:
-            model = await loop.run_in_executor(get_mlx_executor(), _load_sync)
+            model = await loop.run_in_executor(get_tts_mlx_executor(), _load_sync)
         except Exception as exc:
             # #800: MLX-packaged repos (Qwen3-ASR-*-MLX-*, some mlx-community
             # whisper variants) often omit preprocessor_config.json, which
@@ -257,7 +257,7 @@ class STTEngine(BaseNonStreamingEngine):
         gc.collect()
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
-            get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
+            get_tts_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
         )
         logger.info(f"STT engine stopped: {self._model_name}")
 
@@ -364,7 +364,7 @@ class STTEngine(BaseNonStreamingEngine):
         try:
             loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(
-                get_mlx_executor(), _transcribe_sync
+                get_tts_mlx_executor(), _transcribe_sync
             )
 
             elapsed = time.monotonic() - t0
@@ -488,7 +488,7 @@ class STTEngine(BaseNonStreamingEngine):
         try:
             loop = asyncio.get_running_loop()
             while True:
-                chunk = await loop.run_in_executor(get_mlx_executor(), _next_chunk)
+                chunk = await loop.run_in_executor(get_tts_mlx_executor(), _next_chunk)
                 if chunk is sentinel:
                     break
                 chunk_count += 1

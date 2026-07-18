@@ -25,7 +25,7 @@ from typing import Any, Dict, Optional
 import mlx.core as mx
 import numpy as np
 
-from ..engine_core import get_mlx_executor
+from ..engine_core import get_tts_mlx_executor
 from .audio_utils import DEFAULT_SAMPLE_RATE as _DEFAULT_SAMPLE_RATE
 from .audio_utils import audio_to_wav_bytes as _audio_to_wav_bytes
 from .base import BaseNonStreamingEngine
@@ -315,7 +315,7 @@ class STSEngine(BaseNonStreamingEngine):
                 ) from exc
 
         loop = asyncio.get_running_loop()
-        self._model = await loop.run_in_executor(get_mlx_executor(), _load_sync)
+        self._model = await loop.run_in_executor(get_tts_mlx_executor(), _load_sync)
         logger.info(f"STS engine started: {self._model_name}")
 
     async def stop(self) -> None:
@@ -329,7 +329,7 @@ class STSEngine(BaseNonStreamingEngine):
         gc.collect()
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
-            get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
+            get_tts_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
         )
         logger.info(f"STS engine stopped: {self._model_name}")
 
@@ -386,7 +386,7 @@ class STSEngine(BaseNonStreamingEngine):
         )
         try:
             loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(get_mlx_executor(), _process_sync)
+            result = await loop.run_in_executor(get_tts_mlx_executor(), _process_sync)
 
             elapsed = time.monotonic() - t0
             logger.info(

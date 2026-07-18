@@ -18,7 +18,7 @@ from typing import Any, Dict, Optional
 import mlx.core as mx
 import numpy as np
 
-from ..engine_core import get_mlx_executor
+from ..engine_core import get_tts_mlx_executor
 from .audio_utils import DEFAULT_SAMPLE_RATE as _DEFAULT_SAMPLE_RATE
 from .audio_utils import audio_to_wav_bytes as _audio_to_wav_bytes
 from .base import BaseNonStreamingEngine
@@ -97,8 +97,10 @@ class TTSEngine(BaseNonStreamingEngine):
     async def start(self) -> None:
         """Start the engine (load model if not loaded).
 
-        Model loading runs on the global MLX executor to avoid Metal
-        command buffer races with concurrent BatchGenerator steps.
+        Model loading runs on the dedicated TTS MLX executor to avoid Metal
+        command buffer races with LLM models. After loading, a warmup
+        generation is run to compile Metal kernels, so the first real
+        request is faster.
         mlx-audio is imported here (lazily) to avoid module-level errors
         when the package is not installed.
         """
@@ -137,7 +139,38 @@ class TTSEngine(BaseNonStreamingEngine):
                 return _load_model(model_name, strict=False)
 
         loop = asyncio.get_running_loop()
-        self._model = await loop.run_in_executor(get_mlx_executor(), _load_sync)
+        self._model = await loop.run_in_executor(get_tts_mlx_executor(), _load_sync)
+
+        # Warmup: run a short generation to compile Metal kernels.
+        # Without this, the first real request pays the JIT compilation cost
+        # (can be 10-30s depending on model size).
+        try:
+            def _warmup():
+                gen_kwargs = {"text": "Warmup.", "verbose": False}
+                # Determine the correct kwarg for voice/instruct based on model
+                import inspect
+
+                gen_params = inspect.signature(self._model.generate).parameters
+                if "voice" in gen_params:
+                    # Try to get a default voice (e.g., 'ryan' for Qwen3-TTS)
+                    if hasattr(self._model, "supported_speakers") and self._model.supported_speakers:
+                        gen_kwargs["voice"] = self._model.supported_speakers[0]
+                    else:
+                        gen_kwargs["voice"] = "default"
+                elif "instruct" in gen_params:
+                    gen_kwargs["instruct"] = "default"
+                # Run a short generation to compile kernels
+                list(self._model.generate(**gen_kwargs))
+
+            await loop.run_in_executor(get_tts_mlx_executor(), _warmup)
+            logger.info(f"TTS engine warmup complete: {self._model_name}")
+        except Exception as exc:
+            logger.warning(
+                "TTS warmup failed for %s (non-fatal, first request will be slower): %s",
+                self._model_name,
+                exc,
+            )
+
         logger.info(f"TTS engine started: {self._model_name}")
 
     async def stop(self) -> None:
@@ -151,7 +184,7 @@ class TTSEngine(BaseNonStreamingEngine):
         gc.collect()
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(
-            get_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
+            get_tts_mlx_executor(), lambda: (mx.synchronize(), mx.clear_cache())
         )
         logger.info(f"TTS engine stopped: {self._model_name}")
 
@@ -285,7 +318,7 @@ class TTSEngine(BaseNonStreamingEngine):
         )
         try:
             loop = asyncio.get_running_loop()
-            result = await loop.run_in_executor(get_mlx_executor(), _synthesize_sync)
+            result = await loop.run_in_executor(get_tts_mlx_executor(), _synthesize_sync)
 
             elapsed = time.monotonic() - t0
             logger.info(
@@ -412,7 +445,7 @@ class TTSEngine(BaseNonStreamingEngine):
         try:
             loop = asyncio.get_running_loop()
             while True:
-                chunk = await loop.run_in_executor(get_mlx_executor(), _next_pcm_chunk)
+                chunk = await loop.run_in_executor(get_tts_mlx_executor(), _next_pcm_chunk)
                 if chunk is sentinel:
                     break
                 if chunk is None:
