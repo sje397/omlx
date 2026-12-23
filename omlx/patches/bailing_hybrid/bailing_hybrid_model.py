@@ -29,10 +29,17 @@ from .base import (
 from .cache import ArraysCache, KVCache
 from .gated_delta import gated_delta_kernel, gated_delta_ops, normalize_qk
 from .mla import MultiLinear
+from .pipeline import PipelineMixin
 from .rope_utils import initialize_rope
 from .switch_layers import SwitchGLU
 
 logger = logging.getLogger(__name__)
+
+# Pipelining is installed on the vendored LanguageModel below rather than by a
+# separate patch module, so the planner's capability check reads the answer
+# from here. The pipeline method consumes oMLX's planned layer ranges.
+SUPPORTS_PIPELINE = True
+HONORS_PIPELINE_ASSIGNMENT = True
 
 
 @dataclass
@@ -873,7 +880,7 @@ class MTPLayer(DecoderLayer):
         return self.final_layernorm(super().__call__(x, mask, cache, rotary=rotary))
 
 
-class LanguageModel(nn.Module):
+class LanguageModel(PipelineMixin, nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.word_embeddings = nn.Embedding(args.vocab_size, args.hidden_size)
@@ -882,13 +889,26 @@ class LanguageModel(nn.Module):
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
-        # Find a representative attention layer index for offset/mask sizing.
+        # Representative attention layer indices for offset/mask sizing.
+        self._set_mask_indices()
+
+    def _set_mask_indices(self) -> None:
+        """Stage-local indices of the first MLA and KDA layers, if any.
+
+        A pipeline split can give a stage only MLA layers, only KDA layers or
+        none of one kind, so each index is resolved against this stage's layers
+        and may be ``None``.
+        """
         self._attn_idx = next(
-            (i for i, l in enumerate(self.layers) if l.is_global), 0
+            (i for i, l in enumerate(self.pipeline_layers) if l.is_global), None
         )
         self._gla_idx = next(
-            (i for i, l in enumerate(self.layers) if not l.is_global), 0
+            (i for i, l in enumerate(self.pipeline_layers) if not l.is_global), None
         )
+
+    def pipeline(self, group, split=None):
+        PipelineMixin.pipeline(self, group, split)
+        self._set_mask_indices()
 
     def __call__(
         self,
@@ -901,31 +921,73 @@ class LanguageModel(nn.Module):
         h = self.word_embeddings(inputs) if inputs_embeds is None else inputs_embeds
 
         has_cache = cache is not None
+        layers = self.pipeline_layers
         if cache is None:
-            cache = [None] * len(self.layers)
+            cache = [None] * len(layers)
 
-        attn_mask = create_attention_mask(h, cache[self._attn_idx], return_array=True)
-        gla_mask = create_ssm_mask(h, cache[self._gla_idx])
-        offset = (
-            cache[self._attn_idx].offset if cache[self._attn_idx] is not None else 0
+        attn_cache = (
+            cache[self._attn_idx] if self._attn_idx is not None else None
         )
+        gla_cache = cache[self._gla_idx] if self._gla_idx is not None else None
+        attn_mask = (
+            create_attention_mask(h, attn_cache, return_array=True)
+            if self._attn_idx is not None
+            else None
+        )
+        gla_mask = (
+            create_ssm_mask(h, gla_cache) if self._gla_idx is not None else None
+        )
+        offset = attn_cache.offset if attn_cache is not None else 0
         if hasattr(offset, "dtype"):
             offset = offset + 0
+
+        pipeline_rank = self.pipeline_rank
+        pipeline_size = self.pipeline_size
+        if pipeline_rank < pipeline_size - 1:
+            h = mx.distributed.recv_like(h, (pipeline_rank + 1) % pipeline_size)
 
         eval_every = (
             _DECODE_EVAL_EVERY if has_cache and h.shape[1] <= _ABSORBED_MAX_L else 0
         )
-        n_layers = len(self.layers)
-        for idx, (layer, c) in enumerate(zip(self.layers, cache)):
+        n_layers = len(layers)
+        for idx, (layer, c) in enumerate(zip(layers, cache)):
             mask = attn_mask if layer.is_global else gla_mask
             h = layer(h, mask, c, offset=offset, n_confirmed=n_confirmed, rotary=rotary)
             if eval_every and (idx + 1) % eval_every == 0 and idx + 1 < n_layers:
                 mx.async_eval(h)
 
+        if pipeline_rank != 0:
+            h = mx.distributed.send(h, (pipeline_rank - 1) % pipeline_size)
+            _anchor_stage_send(cache[-1] if cache else None, h)
+
+        if pipeline_size > 1:
+            h = mx.distributed.all_gather(h)[: h.shape[0]]
+
         return self.norm(h)
 
 
+def _anchor_stage_send(last_cache: Any, h: mx.array) -> None:
+    """Keep the stage send in the lazy graph for either cache family.
+
+    A worker rank driven with skip_logits=True evaluates only cache state, so
+    the send must be reachable from it.
+    """
+    if last_cache is None:
+        return
+    if hasattr(last_cache, "keys"):
+        if last_cache.keys is not None:
+            last_cache.keys = mx.depends(last_cache.keys, h)
+        return
+    first = last_cache[0]
+    if first is not None:
+        last_cache[0] = mx.depends(first, h)
+
+
 class Model(nn.Module):
+    # Cluster workers on ranks other than zero may advance their pipeline stage
+    # without the vocabulary projection (skip_logits=True).
+    _omlx_supports_rank_zero_logits = True
+
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -949,6 +1011,12 @@ class Model(nn.Module):
             return self.model.word_embeddings.as_linear(hidden)
         return self.lm_head(hidden)
 
+    @property
+    def _omlx_output_vocab_size(self) -> int:
+        return int(self.args.vocab_size)
+
+    _anchor_stage_send = staticmethod(_anchor_stage_send)
+
     def __call__(
         self,
         inputs: mx.array,
@@ -958,6 +1026,7 @@ class Model(nn.Module):
         inputs_embeds: Optional[mx.array] = None,
         rotary: Optional[Rotary] = None,
         rope_deltas: Optional[mx.array] = None,
+        skip_logits: bool = False,
     ) -> mx.array:
         out = self.model(
             inputs,
@@ -966,6 +1035,8 @@ class Model(nn.Module):
             inputs_embeds=inputs_embeds,
             rotary=rotary,
         )
+        if skip_logits:
+            return out
         if return_hidden:
             return self._logits(out), out
         if not n_confirmed and hasattr(self, "mtp"):
@@ -1242,7 +1313,9 @@ class Model(nn.Module):
 
     @property
     def layers(self):
-        return self.model.layers
+        # After a pipeline split this stage owns only pipeline_layers; the
+        # entries before start_idx are None placeholders.
+        return self.model.pipeline_layers
 
     def make_cache(self):
         caches = []

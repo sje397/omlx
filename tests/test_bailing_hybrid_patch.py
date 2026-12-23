@@ -112,12 +112,12 @@ def test_apply_replaces_upstream_ling26_module(monkeypatch):
 
 
 def test_cluster_planner_judges_the_vendored_module():
-    """Upstream's Ling 2.6 module declares pipelining; Ling 3.0 does not."""
+    """The vendored Ling 3.0 module declares pipeline support itself."""
     from omlx.cluster import planner
 
     _load_patch_module()
 
-    assert planner._supports_pipeline(_minimal_config()) is False
+    assert planner._supports_pipeline(_minimal_config()) is True
 
 
 def test_apply_propagates_clamp_install_failure(monkeypatch):
@@ -1314,3 +1314,192 @@ def test_kda_fused_decode_model_matches_reference_with_rollback(
     for actual, expected in zip(fused[0] + fused[1], reference[0] + reference[1]):
         assert actual.shape == expected.shape
         assert mx.allclose(actual, expected, rtol=2e-2, atol=2e-2).item()
+
+
+class _StageGroup:
+    """Minimal distributed group carrying one pipeline rank's position."""
+
+    def __init__(self, rank: int, size: int):
+        self._rank = rank
+        self._size = size
+
+    def rank(self) -> int:
+        return self._rank
+
+    def size(self) -> int:
+        return self._size
+
+
+def _stub_stage_collectives(monkeypatch):
+    """Record stage collectives instead of talking to other ranks."""
+    calls = []
+
+    def recv_like(x, src):
+        calls.append(("recv_like", src))
+        return x
+
+    def send(x, dst):
+        calls.append(("send", dst))
+        return x
+
+    def all_gather(x, **kwargs):
+        calls.append(("all_gather",))
+        return x
+
+    monkeypatch.setattr(mx.distributed, "recv_like", recv_like)
+    monkeypatch.setattr(mx.distributed, "send", send)
+    monkeypatch.setattr(mx.distributed, "all_gather", all_gather)
+    return calls
+
+
+def test_vendored_module_declares_the_pipeline_assignment_contract(tmp_path):
+    """The planner's capability and honour checks both see the vendored module."""
+    from omlx.cluster import planner
+    from omlx.cluster.pipeline_compat import pipeline_assignment_is_honored
+
+    module = _load_patch_module()
+    (tmp_path / "config.json").write_text(json.dumps(_minimal_config()))
+
+    assert module.SUPPORTS_PIPELINE is True
+    assert module.HONORS_PIPELINE_ASSIGNMENT is True
+    assert planner._supports_pipeline(_minimal_config()) is True
+    assert pipeline_assignment_is_honored(tmp_path) is True
+
+
+def test_pipeline_stage_reads_mask_indices_from_the_layers_it_owns(monkeypatch):
+    """A stage can own only MLA layers or only KDA layers after a split."""
+    bailing_hybrid = _load_patch_module()
+    calls = _stub_stage_collectives(monkeypatch)
+    # layer_group_size=3 over 4 layers makes layers 2 and 3 global (MLA) and
+    # layers 0 and 1 KDA, so the default even split [2, 2] gives rank 0 the
+    # two MLA layers and rank 1 the two KDA layers.
+    config = _minimal_config(num_hidden_layers=4, layer_group_size=3)
+
+    anchored = []
+    real_depends = mx.depends
+
+    def depends_spy(a, b):
+        anchored.append(True)
+        return real_depends(a, b)
+
+    monkeypatch.setattr(mx, "depends", depends_spy)
+
+    masks = []
+    real_attn_mask = bailing_hybrid.create_attention_mask
+
+    def attn_mask_spy(*args, **kwargs):
+        masks.append(True)
+        return real_attn_mask(*args, **kwargs)
+
+    monkeypatch.setattr(bailing_hybrid, "create_attention_mask", attn_mask_spy)
+
+    indices = {}
+    for rank in (0, 1):
+        del anchored[:]
+        del masks[:]
+        model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
+        model.model.pipeline(_StageGroup(rank, 2))
+        indices[rank] = (model.model._attn_idx, model.model._gla_idx)
+        out = model(mx.array([[1, 2, 3]], dtype=mx.int32), cache=model.make_cache())
+        mx.eval(out)
+        assert out.shape == (1, 3, config["vocab_size"])
+        assert len(model.make_cache()) == len(model.model.pipeline_layers)
+        # Only the sending rank keeps its send in the lazy graph, so a worker
+        # rank evaluating cache state alone still executes it.
+        assert len(anchored) == (1 if rank else 0)
+        # A stage with no MLA layer builds no attention mask.
+        assert len(masks) == (1 if rank == 0 else 0)
+
+    assert indices[0] == (0, None)
+    assert indices[1] == (None, 0)
+    assert [c for c in calls if c[0] == "recv_like"] == [("recv_like", 1)]
+    assert [c for c in calls if c[0] == "send"] == [("send", 0)]
+    assert [c[0] for c in calls].count("all_gather") == 2
+
+
+def test_unequal_pipeline_plan_assigns_the_planned_layers(monkeypatch):
+    """The vendored pipeline hook consumes oMLX's planned layer ranges."""
+    from omlx.cluster.planner import (
+        PipelineAssignment,
+        install_unequal_pipeline_plan,
+    )
+
+    bailing_hybrid = _load_patch_module()
+    _stub_stage_collectives(monkeypatch)
+    config = _minimal_config(num_hidden_layers=4, layer_group_size=3)
+    assignments = [
+        PipelineAssignment(
+            node_id="rank1",
+            rank=1,
+            start_layer=0,
+            end_layer=1,
+            layer_weight_bytes=0,
+            fixed_weight_bytes=0,
+            reserve_bytes=0,
+            capacity_bytes=0,
+        ),
+        PipelineAssignment(
+            node_id="rank0",
+            rank=0,
+            start_layer=1,
+            end_layer=4,
+            layer_weight_bytes=0,
+            fixed_weight_bytes=0,
+            reserve_bytes=0,
+            capacity_bytes=0,
+        ),
+    ]
+
+    owned = {}
+    indices = {}
+    with install_unequal_pipeline_plan(assignments):
+        for rank in (0, 1):
+            model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
+            model.model.pipeline(_StageGroup(rank, 2))
+            owned[rank] = [layer.is_global for layer in model.model.pipeline_layers]
+            indices[rank] = (model.model._attn_idx, model.model._gla_idx)
+            out = model(
+                mx.array([[1, 2, 3]], dtype=mx.int32),
+                cache=model.make_cache(),
+                skip_logits=True,
+            )
+            mx.eval(out)
+            assert out.shape == (1, 3, config["hidden_size"])
+
+    assert owned[1] == [False]
+    assert owned[0] == [False, True, True]
+    assert indices[1] == (None, 0)
+    assert indices[0] == (1, 0)
+
+
+def test_skip_logits_returns_the_stage_hidden_state(monkeypatch):
+    bailing_hybrid = _load_patch_module()
+    _stub_stage_collectives(monkeypatch)
+    config = _minimal_config(num_hidden_layers=4, layer_group_size=3)
+    model = bailing_hybrid.Model(bailing_hybrid.ModelArgs.from_dict(config))
+    model.model.pipeline(_StageGroup(1, 2))
+
+    hidden = model(mx.array([[1, 2, 3]], dtype=mx.int32), skip_logits=True)
+    mx.eval(hidden)
+
+    assert hidden.shape == (1, 3, config["hidden_size"])
+
+
+def test_stage_send_is_anchored_to_the_last_cache_entry():
+    bailing_hybrid = _load_patch_module()
+    h = mx.zeros((1, 2, 4))
+
+    class _KVCacheStub:
+        keys = mx.zeros((1, 2))
+
+    kv = _KVCacheStub()
+    before = kv.keys
+    bailing_hybrid.Model._anchor_stage_send(kv, h)
+    assert kv.keys is not before
+    assert bool((kv.keys == before).all())
+
+    array_cache = [mx.zeros((1, 2)), mx.zeros((1, 2))]
+    before = array_cache[0]
+    bailing_hybrid.Model._anchor_stage_send(array_cache, h)
+    assert array_cache[0] is not before
+    assert bool((array_cache[0] == before).all())
